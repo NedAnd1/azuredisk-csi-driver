@@ -432,7 +432,7 @@ func (s *kataTestDirectVolume) IsVolumeMounted(target string) (bool, error) {
 }
 
 // newKataTestDriver builds an isolated, fake-only lifecycle fixture.
-func newKataTestDriver(t *testing.T) (*Driver, *mount.FakeMounter, *mounter.FakeSafeMounter) {
+func newKataTestDriver(t *testing.T) (*Driver, *mounter.FakeSafeMounter, *mounter.FakeSafeMounter) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("Kata filesystem lifecycle is Linux-only")
@@ -441,11 +441,7 @@ func newKataTestDriver(t *testing.T) (*Driver, *mount.FakeMounter, *mounter.Fake
 		ioHandler: azureutils.NewFakeIOHandler(), hostUtil: azureutils.NewFakeHostUtil()}
 	safeMounter, err := mounter.NewFakeSafeMounter()
 	require.NoError(t, err)
-	exec := safeMounter.Exec.(*mounter.FakeSafeMounter)
-	// Unlike FakeSafeMounter.Mount, this fake retains mount state across RPCs.
-	// No commands or mounts are allowed to escape to the real node.
-	mounts := mount.NewFakeMounter(nil)
-	safeMounter.Interface = mounts
+	safeMounterImpl := safeMounter.Interface.(*mounter.FakeSafeMounter)
 	d.mounter = safeMounter
 	d.enableKataMount = true
 	d.isKataNode = true
@@ -454,7 +450,7 @@ func newKataTestDriver(t *testing.T) (*Driver, *mount.FakeMounter, *mounter.Fake
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "default", UID: "test-pod-uid"}, Spec: corev1.PodSpec{RuntimeClassName: ptr.To("kata")}},
 		&nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "kata", Annotations: map[string]string{kataAnnotationKey: kataAnnotationValue}}, Handler: "kata"},
 	)
-	return d, mounts, exec
+	return d, safeMounterImpl, safeMounterImpl
 }
 
 // kataTestRequest supplies supported filesystem CSI publication inputs.

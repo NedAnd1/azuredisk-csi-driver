@@ -824,19 +824,25 @@ func TestFlushAndInvalidateBlockDevice(t *testing.T) {
 
 // installUnmountSeams overrides the unmountAndInvalidateDevice indirection seams (restoring them on
 // cleanup) so the destructive sequence can be driven deterministically without real devices or root.
-// It records the unmount/flush steps, in order, into *events.
-func installUnmountSeams(t *testing.T, devicePath string, devErr, cleanupErr, flushErr error, events *[]string) {
+// It records the remount-readonly/unmount/flush steps, in order, into *events.
+func installUnmountSeams(t *testing.T, devicePath string, devErr, remountErr, cleanupErr, flushErr error, events *[]string) {
 	t.Helper()
 	origGet := getDeviceNameFromMount
+	origRemount := remountReadOnly
 	origCleanup := cleanupMountPoint
 	origFlush := flushAndInvalidateBlockDevice
 	t.Cleanup(func() {
 		getDeviceNameFromMount = origGet
+		remountReadOnly = origRemount
 		cleanupMountPoint = origCleanup
 		flushAndInvalidateBlockDevice = origFlush
 	})
 	getDeviceNameFromMount = func(_ mount.Interface, _ string) (string, int, error) {
 		return devicePath, 1, devErr
+	}
+	remountReadOnly = func(_ string, _ *mount.SafeFormatAndMount) error {
+		*events = append(*events, "remount")
+		return remountErr
 	}
 	cleanupMountPoint = func(_ string, _ mount.Interface, _ bool) error {
 		*events = append(*events, "unmount")
@@ -849,7 +855,7 @@ func installUnmountSeams(t *testing.T, devicePath string, devErr, cleanupErr, fl
 }
 
 // TestUnmountAndInvalidateDeviceSequence verifies that unmountAndInvalidateDevice
-// performs unmount -> flush -> delete as expected for various kinds of inputs.
+// performs remount-readonly -> unmount -> flush -> delete as expected for various kinds of inputs.
 func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 	const staging = "/var/lib/kubelet/plugins/kubernetes.io/csi/pv/globalmount"
 
@@ -863,13 +869,13 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 
 	t.Run("successful cleanup flushes partition+whole-disk and deletes the SCSI device", func(t *testing.T) {
 		var events []string
-		installUnmountSeams(t, "/dev/sdzz1", nil, nil, nil, &events)
+		installUnmountSeams(t, "/dev/sdzz1", nil, nil, nil, nil, &events)
 		io := azureutils.NewFakeIOHandlerWithOptions(azureutils.FakeIOHandlerOptions{})
 
 		if err := unmountAndInvalidateDevice(staging, io, newMounter(t)); err != nil {
 			t.Fatalf("unmountAndInvalidateDevice returned error: %v", err)
 		}
-		want := []string{"unmount", "flush:/dev/sdzz1", "flush:/dev/sdzz"}
+		want := []string{"remount", "unmount", "flush:/dev/sdzz1", "flush:/dev/sdzz"}
 		if !reflect.DeepEqual(events, want) {
 			t.Fatalf("sequence = %v, want %v", events, want)
 		}
@@ -890,15 +896,15 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 
 	t.Run("unmount failure prevents flush and delete", func(t *testing.T) {
 		var events []string
-		unmountErr := errors.New("boom: unmount failed")
-		installUnmountSeams(t, "/dev/sdzz1", nil, unmountErr, nil, &events)
+		unmountErr := errors.New("unmount failed")
+		installUnmountSeams(t, "/dev/sdzz1", nil, nil, unmountErr, nil, &events)
 		io := azureutils.NewFakeIOHandlerWithOptions(azureutils.FakeIOHandlerOptions{})
 
 		err := unmountAndInvalidateDevice(staging, io, newMounter(t))
 		if !errors.Is(err, unmountErr) {
 			t.Fatalf("err = %v, want %v", err, unmountErr)
 		}
-		if want := []string{"unmount"}; !reflect.DeepEqual(events, want) {
+		if want := []string{"remount", "unmount"}; !reflect.DeepEqual(events, want) {
 			t.Fatalf("sequence = %v, want %v (flush/delete must not run after unmount failure)", events, want)
 		}
 		if len(io.Writes()) != 0 {
@@ -906,15 +912,33 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 		}
 	})
 
+	t.Run("remount read-only failure prevents unmount, flush and delete", func(t *testing.T) {
+		var events []string
+		remountErr := errors.New("remount read-only failed")
+		installUnmountSeams(t, "/dev/sdzz1", nil, remountErr, nil, nil, &events)
+		io := azureutils.NewFakeIOHandlerWithOptions(azureutils.FakeIOHandlerOptions{})
+
+		err := unmountAndInvalidateDevice(staging, io, newMounter(t))
+		if !errors.Is(err, remountErr) {
+			t.Fatalf("err = %v, want %v", err, remountErr)
+		}
+		if want := []string{"remount"}; !reflect.DeepEqual(events, want) {
+			t.Fatalf("sequence = %v, want %v (nothing else may run after remount read-only failure)", events, want)
+		}
+		if len(io.Writes()) != 0 {
+			t.Fatalf("writes = %d instead of 0 after remount read-only failure", len(io.Writes()))
+		}
+	})
+
 	t.Run("nvme device is flushed but never deleted", func(t *testing.T) {
 		var events []string
-		installUnmountSeams(t, "/dev/nvme9n9", nil, nil, nil, &events)
+		installUnmountSeams(t, "/dev/nvme9n9", nil, nil, nil, nil, &events)
 		io := azureutils.NewFakeIOHandlerWithOptions(azureutils.FakeIOHandlerOptions{})
 
 		if err := unmountAndInvalidateDevice(staging, io, newMounter(t)); err != nil {
 			t.Fatalf("unmountAndInvalidateDevice returned error: %v", err)
 		}
-		if want := []string{"unmount", "flush:/dev/nvme9n9"}; !reflect.DeepEqual(events, want) {
+		if want := []string{"remount", "unmount", "flush:/dev/nvme9n9"}; !reflect.DeepEqual(events, want) {
 			t.Fatalf("sequence = %v, want %v", events, want)
 		}
 		if len(io.Writes()) != 0 {
@@ -925,7 +949,7 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 	t.Run("already-unstaged path is idempotent (no device, no flush/delete)", func(t *testing.T) {
 		var events []string
 		// A failed device lookup (not mounted) yields an empty device -> early return after unmount.
-		installUnmountSeams(t, "", errors.New("not mounted"), nil, nil, &events)
+		installUnmountSeams(t, "", errors.New("not mounted"), nil, nil, nil, &events)
 		io := azureutils.NewFakeIOHandlerWithOptions(azureutils.FakeIOHandlerOptions{})
 
 		for i := 0; i < 2; i++ { // retry-safe: a second call behaves identically
@@ -933,7 +957,7 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 				t.Fatalf("call %d returned error: %v", i, err)
 			}
 		}
-		if want := []string{"unmount", "unmount"}; !reflect.DeepEqual(events, want) {
+		if want := []string{"remount", "unmount", "remount", "unmount"}; !reflect.DeepEqual(events, want) {
 			t.Fatalf("sequence = %v, want %v", events, want)
 		}
 		if len(io.Writes()) != 0 {
@@ -945,13 +969,13 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 		var events []string
 		// A device-mapper path matches neither sd* nor nvme*, so wholeDiskName is empty: no extra
 		// whole-disk flush target is appended, and the SCSI delete is skipped.
-		installUnmountSeams(t, "/dev/mapper/test-vol", nil, nil, nil, &events)
+		installUnmountSeams(t, "/dev/mapper/test-vol", nil, nil, nil, nil, &events)
 		io := azureutils.NewFakeIOHandlerWithOptions(azureutils.FakeIOHandlerOptions{})
 
 		if err := unmountAndInvalidateDevice(staging, io, newMounter(t)); err != nil {
 			t.Fatalf("unmountAndInvalidateDevice returned error: %v", err)
 		}
-		if want := []string{"unmount", "flush:/dev/mapper/test-vol"}; !reflect.DeepEqual(events, want) {
+		if want := []string{"remount", "unmount", "flush:/dev/mapper/test-vol"}; !reflect.DeepEqual(events, want) {
 			t.Fatalf("sequence = %v, want %v", events, want)
 		}
 		if len(io.Writes()) != 0 {
@@ -961,7 +985,7 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 
 	t.Run("flush errors do not skip the SCSI device delete", func(t *testing.T) {
 		var events []string
-		installUnmountSeams(t, "/dev/sdzz1", nil, nil, errors.New("flush boom"), &events)
+		installUnmountSeams(t, "/dev/sdzz1", nil, nil, nil, errors.New("flush failed"), &events)
 		io := azureutils.NewFakeIOHandlerWithOptions(azureutils.FakeIOHandlerOptions{})
 
 		if err := unmountAndInvalidateDevice(staging, io, newMounter(t)); err != nil {
@@ -969,7 +993,7 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 		}
 		// Flushing is best-effort: both targets are still attempted and, crucially, the delete still
 		// happens -- a failed flush must never block the removal that prevents stale-cache reuse.
-		if want := []string{"unmount", "flush:/dev/sdzz1", "flush:/dev/sdzz"}; !reflect.DeepEqual(events, want) {
+		if want := []string{"remount", "unmount", "flush:/dev/sdzz1", "flush:/dev/sdzz"}; !reflect.DeepEqual(events, want) {
 			t.Fatalf("sequence = %v, want %v", events, want)
 		}
 		if len(io.Writes()) != 1 || io.Writes()[0].Path != "/sys/class/block/sdzz/device/delete" {
@@ -979,7 +1003,7 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 
 	t.Run("SCSI device delete failure is swallowed (returns nil)", func(t *testing.T) {
 		var events []string
-		installUnmountSeams(t, "/dev/sdzz1", nil, nil, nil, &events)
+		installUnmountSeams(t, "/dev/sdzz1", nil, nil, nil, nil, &events)
 		io := azureutils.NewFakeIOHandlerWithOptions(azureutils.FakeIOHandlerOptions{WriteError: errors.New("permission denied")})
 
 		// A failed SCSI delete is best-effort: it is logged, not returned.

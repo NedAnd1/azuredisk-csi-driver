@@ -17,7 +17,9 @@ limitations under the License.
 package mounter
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -39,9 +41,6 @@ type MountCall struct {
 type FakeSafeMounter struct {
 	mount.FakeMounter
 	testingexec.FakeExec
-
-	// MountCalls records every Mount call in order, for assertions in tests.
-	MountCalls []MountCall
 }
 
 // NewFakeSafeMounter creates a mount.SafeFormatAndMount instance suitable for use in unit tests.
@@ -61,12 +60,7 @@ func NewFakeSafeMounter() (*mount.SafeFormatAndMount, error) {
 
 // Mount overrides mount.FakeMounter.Mount.
 func (f *FakeSafeMounter) Mount(source, target, fstype string, options []string) error {
-	f.MountCalls = append(f.MountCalls, MountCall{
-		Source:  source,
-		Target:  target,
-		FSType:  fstype,
-		Options: append([]string(nil), options...),
-	})
+	err := f.FakeMounter.Mount(source, target, fstype, options)
 
 	if strings.Contains(source, "error_mount") {
 		return fmt.Errorf("fake Mount: source error")
@@ -74,29 +68,34 @@ func (f *FakeSafeMounter) Mount(source, target, fstype string, options []string)
 		return fmt.Errorf("fake Mount: target error")
 	}
 
-	return nil
+	return err
 }
 
 // MountSensitive overrides mount.FakeMounter.MountSensitive.
-func (f *FakeSafeMounter) MountSensitive(source, target, _ string, _, _ []string) error {
+func (f *FakeSafeMounter) MountSensitive(source, target, fstype string, opts, sopts []string) error {
+	err := f.FakeMounter.MountSensitive(source, target, fstype, opts, sopts)
+
 	if strings.Contains(source, "error_mount_sens") {
 		return fmt.Errorf("fake MountSensitive: source error")
 	} else if strings.Contains(target, "error_mount_sens") {
 		return fmt.Errorf("fake MountSensitive: target error")
 	}
 
-	return nil
+	return err
 }
 
 // IsLikelyNotMountPoint overrides mount.FakeMounter.IsLikelyNotMountPoint.
 func (f *FakeSafeMounter) IsLikelyNotMountPoint(file string) (bool, error) {
+	val, err := f.FakeMounter.IsLikelyNotMountPoint(file)
+
 	if strings.Contains(file, "error_is_likely") {
 		return false, fmt.Errorf("fake IsLikelyNotMountPoint: fake error")
 	}
 	if strings.Contains(file, "false_is_likely") {
 		return false, nil
 	}
-	return true, nil
+
+	return val, err
 }
 
 // IsMountPoint overrides mount.FakeMounter.IsMountPoint.
@@ -123,4 +122,34 @@ func (f *FakeSafeMounter) SetNextCommandOutputScripts(scripts ...testingexec.Fak
 
 		f.CommandScript = append(f.CommandScript, fakeCmdAction)
 	}
+}
+
+func (f *FakeSafeMounter) GetMountOptions(logIndex int) ([]string, bool) {
+	log := f.GetLog()
+	if logIndex < 0 || logIndex >= len(log) {
+		return []string{}, false
+	}
+	src := log[logIndex].Source
+	tgt := log[logIndex].Target
+	mps, _ := f.List()
+	for _, mp := range mps {
+		if mp.Device == src && mp.Path == tgt {
+			return mp.Opts, true
+		}
+	}
+	return []string{}, false
+}
+
+func (f *FakeSafeMounter) preReadOnlyRemountHook(path string) *error {
+	return nil
+}
+
+func (f *FakeSafeMounter) postReadOnlyRemountHook(path string, err error) error {
+	if errors.Is(err, os.ErrPermission) {
+		if _, err := os.Lstat(path); err == nil {
+			// If the path exists, remount-readonly can fail in unit tests due to lack of privileges.
+			return nil
+		}
+	}
+	return err
 }

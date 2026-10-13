@@ -40,6 +40,7 @@ import (
 	utilexec "k8s.io/utils/exec"
 	"sigs.k8s.io/azuredisk-csi-driver/pkg/azureutils"
 	csiMetrics "sigs.k8s.io/azuredisk-csi-driver/pkg/metrics"
+	"sigs.k8s.io/azuredisk-csi-driver/pkg/mounter"
 )
 
 const (
@@ -61,6 +62,7 @@ const (
 var (
 	getDeviceNameFromMount = mount.GetDeviceNameFromMount
 	cleanupMountPoint      = mount.CleanupMountPoint
+	remountReadOnly        = mounter.RemountReadOnly
 	ioctlSetInt            = unix.IoctlSetInt
 	// wholeDiskNameRegexp captures the whole-disk prefix of a SCSI (sd*) or NVMe (nvme*) device name,
 	// dropping any partition suffix (sdc1 -> sdc, nvme0n1p1 -> nvme0n1); empty for anything else.
@@ -622,9 +624,8 @@ func (d *Driver) GetVolumeStats(_ context.Context, m *mount.SafeFormatAndMount, 
 	}, nil
 }
 
-// unmountAndInvalidateDevice unmounts the staging path and invalidates the backing device's caches
-// so any pending changes are flushed, mitigating cache inconsistencies especially with SCSI devices.
-// The device cache invalidation is best-effort; only an unmount error is returned.
+// unmountAndInvalidateDevice remounts the fs as read-only, unmounts the staging path and invalidates the backing device's caches
+// to ensure pending changes are flushed, to improve data integrity and to help avoid issues caused by stale device caches in the kernel.
 func unmountAndInvalidateDevice(stagingTargetPath string, io azureutils.IOHandler, m *mount.SafeFormatAndMount) error {
 	// Resolve the underlying block device while still mounted.
 	devicePath, _, err := getDeviceNameFromMount(m, stagingTargetPath)
@@ -635,6 +636,15 @@ func unmountAndInvalidateDevice(stagingTargetPath string, io azureutils.IOHandle
 			devicePath = resolved
 		}
 	}
+
+	// Makes the file-system read-only across all mount namespaces to ensure that there are no active writers
+	// and to prevent a retained superblock from persistently poisoning a subsequent disk with the same LUN slot.
+	// NVMe devices in particular need this because they have no per-disk equivalent to SCSI device deletion
+	// and any component (like udev) which accesses the block device can replenish its cache after we invalidate it.
+	if err := remountReadOnly(stagingTargetPath, m); err != nil {
+		return err
+	}
+
 	wholeDiskName := wholeDiskNameRegexp.FindString(filepath.Base(devicePath))
 
 	// Unmount the driver's global mount.

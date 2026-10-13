@@ -393,6 +393,7 @@ func TestNodeGetInfo(t *testing.T) {
 				// We therefore mock a return of the testVM if the hostname is used.
 				hostname, err := os.Hostname()
 				require.NoError(t, err)
+				hostname = strings.ToLower(hostname) // cloud-provider-azure lowercases the hostname for lookups
 
 				mockVMClient.EXPECT().
 					Get(gomock.Any(), testResourceGroup, hostname, gomock.Any()).
@@ -1327,9 +1328,11 @@ func assertMountedXFSWithNouuid(t *testing.T, d FakeDriver) {
 	t.Helper()
 	fake, ok := d.getMounter().Interface.(*mounter.FakeSafeMounter)
 	require.True(t, ok, "expected a FakeSafeMounter")
-	require.Len(t, fake.MountCalls, 1, "expected exactly one mount")
-	assert.Equal(t, "xfs", fake.MountCalls[0].FSType)
-	assert.Contains(t, fake.MountCalls[0].Options, "nouuid")
+	require.Len(t, fake.GetLog(), 1, "expected exactly one mount")
+	assert.Equal(t, "xfs", fake.GetLog()[0].FSType)
+	opts, optsExist := fake.GetMountOptions(0)
+	require.True(t, optsExist, "expected options for logged mount")
+	assert.Contains(t, opts, "nouuid")
 }
 
 func TestNodeStageVolumeWithoutKubeClient(t *testing.T) {
@@ -2717,7 +2720,7 @@ func TestNodePublishVolume(t *testing.T) {
 		addedTarget = ""
 		addedMountInfo = directvolume.MountInfo{}
 		if fm, ok := fakeMounter.Interface.(*mounter.FakeSafeMounter); ok {
-			fm.MountCalls = nil
+			fm.ResetLog()
 			fm.MountPoints = nil
 			if test.expectedMount && test.req.VolumeCapability.GetMount() != nil {
 				// Ordinary publish starts with a real staging mount in the CSI lifecycle.
@@ -2746,16 +2749,19 @@ func TestNodePublishVolume(t *testing.T) {
 					assert.True(t, info.Mode().IsRegular(), test.desc)
 					assert.DirExists(t, test.req.StagingTargetPath, test.desc)
 					fm := fakeMounter.Interface.(*mounter.FakeSafeMounter)
-					require.Len(t, fm.MountCalls, 1, test.desc)
-					options := []string{"bind"}
+					require.Len(t, fm.GetLog(), 1, test.desc)
+					optionsWanted := []string{"bind"}
 					if test.req.GetReadonly() {
-						options = append(options, "ro")
+						optionsWanted = append(optionsWanted, "ro")
 					}
-					assert.Equal(t, mounter.MountCall{
-						Source:  "/dev/sdd",
-						Target:  test.req.TargetPath,
-						Options: options,
-					}, fm.MountCalls[0], test.desc)
+					assert.Equal(t, mount.FakeAction{
+						Action: mount.FakeActionMount,
+						Source: "/dev/sdd",
+						Target: test.req.TargetPath,
+					}, fm.GetLog()[0], test.desc)
+					currOpts, optsExist := fm.GetMountOptions(0)
+					require.True(t, optsExist, test.desc)
+					assert.Equal(t, currOpts, optionsWanted, test.desc)
 				} else {
 					assert.True(t, info.IsDir(), test.desc)
 				}
