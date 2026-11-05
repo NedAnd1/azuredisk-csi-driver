@@ -21,12 +21,16 @@ package azuredisk
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 	"k8s.io/component-base/metrics/legacyregistry"
 	mount "k8s.io/mount-utils"
@@ -777,6 +781,25 @@ func TestWholeDiskNameRegexp(t *testing.T) {
 	}
 }
 
+func TestNVMeControllerRegexp(t *testing.T) {
+	tests := []struct {
+		device string
+		want   string
+	}{
+		{"nvme0n1", "nvme0"},
+		{"nvme12n3", "nvme12"},
+		{"nvme0n1p1", "nvme0"},
+		{"sdc", ""},
+		{"sdc1", ""},
+		{"", ""},
+	}
+	for _, tc := range tests {
+		if got := nvmeControllerRegexp.FindString(tc.device); got != tc.want {
+			t.Errorf("nvmeControllerRegexp.FindString(%q) = %q, want %q", tc.device, got, tc.want)
+		}
+	}
+}
+
 func TestFlushAndInvalidateBlockDevice(t *testing.T) {
 	t.Run("calls BLKFLSBUF as expected and returns nil", func(t *testing.T) {
 		orig := ioctlSetInt
@@ -1290,6 +1313,119 @@ func TestFindDiskByLunExtended(t *testing.T) {
 			}
 			if !reflect.DeepEqual(gotWrites, test.wantWrites) {
 				t.Errorf("writes = %q, want %q", gotWrites, test.wantWrites)
+			}
+		})
+	}
+}
+
+func TestGetCachedNVMeID(t *testing.T) {
+	const blockName = "nvme0n1"
+	nguidPath := filepath.Join(sysClassBlockPath, blockName, "nguid")
+	uuidPath := filepath.Join(sysClassBlockPath, blockName, "uuid")
+	nguid := "eec2b1a5-9f0e-4d3c-8b2a-112233445566"
+	diskUUID := "11112222-3333-4444-5555-666677778888"
+
+	tests := []struct {
+		name  string
+		files map[string][]byte
+		want  uuid.UUID
+	}{
+		{
+			name:  "nguid is preferred over uuid",
+			files: map[string][]byte{nguidPath: []byte(nguid + "\n"), uuidPath: []byte(diskUUID + "\n")},
+			want:  uuid.MustParse(nguid),
+		},
+		{
+			name:  "falls back to uuid when nguid is absent",
+			files: map[string][]byte{uuidPath: []byte(diskUUID + "\n")},
+			want:  uuid.MustParse(diskUUID),
+		},
+		{
+			name:  "falls back to uuid when nguid is all-zero",
+			files: map[string][]byte{nguidPath: []byte(uuid.Nil.String()), uuidPath: []byte(diskUUID)},
+			want:  uuid.MustParse(diskUUID),
+		},
+		{
+			name:  "skips an unparsable nguid",
+			files: map[string][]byte{nguidPath: []byte("not-a-uuid"), uuidPath: []byte(diskUUID)},
+			want:  uuid.MustParse(diskUUID),
+		},
+		{
+			name:  "returns Nil when neither is present",
+			files: map[string][]byte{},
+			want:  uuid.Nil,
+		},
+		{
+			name:  "returns Nil when both are all-zero",
+			files: map[string][]byte{nguidPath: []byte(uuid.Nil.String()), uuidPath: []byte(uuid.Nil.String())},
+			want:  uuid.Nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			io := azureutils.NewFakeIOHandlerWithOptions(azureutils.FakeIOHandlerOptions{Files: tc.files})
+			assert.Equal(t, tc.want, getCachedNVMeID(io, blockName))
+		})
+	}
+}
+
+func TestVerifyNVMeNamespaceIdentity(t *testing.T) {
+	const (
+		blockName  = "nvme0n1"
+		controller = "nvme0"
+		cachedID   = "11112222-3333-4444-5555-666677778888"
+		otherID    = "99998888-7777-6666-5555-444433332211"
+	)
+	nvmeSource := "/dev/" + blockName
+	normalFileMap := map[string][]byte{filepath.Join(sysClassBlockPath, blockName, "nguid"): append([]byte(cachedID), '\n')}
+	sizeOnlyFileMap := map[string][]byte{filepath.Join(sysClassBlockPath, blockName, "size"): []byte("4096\n")}
+	zeroSizeFileMap := map[string][]byte{filepath.Join(sysClassBlockPath, blockName, "size"): []byte("0\n")}
+	maps.Copy(normalFileMap, sizeOnlyFileMap)
+	rescanPath := filepath.Join(sysClassNVMePath, controller, "rescan_controller")
+
+	tests := []struct {
+		name       string
+		source     string
+		lun        string
+		files      map[string][]byte
+		live       uuid.UUID
+		liveErr    error
+		wantErr    bool
+		wantRescan bool
+	}{
+		{name: "non-NVMe device is skipped", source: "/dev/sdc", lun: "0"},
+		{name: "both ids absent is a no-op", source: nvmeSource, lun: "0", files: sizeOnlyFileMap},
+		{name: "unparsable lun fails", source: nvmeSource, lun: "not-a-lun", files: normalFileMap, wantErr: true},
+		{name: "live read error fails closed", source: nvmeSource, lun: "0", files: normalFileMap, liveErr: errors.New("ioctl failed"), wantErr: true},
+		{name: "match is a no-op", source: nvmeSource, lun: "0", files: normalFileMap, live: uuid.MustParse(cachedID)},
+		{name: "mismatch rescans and fails", source: nvmeSource, lun: "0", files: normalFileMap, live: uuid.MustParse(otherID), wantErr: true, wantRescan: true},
+		{name: "zero-size block device rescans and fails", source: nvmeSource, lun: "0", files: zeroSizeFileMap, wantErr: true, wantRescan: true},
+		{name: "cached id present but live id absent rescans and fails", source: nvmeSource, lun: "0", files: normalFileMap, live: uuid.Nil, wantErr: true, wantRescan: true},
+		{name: "cached id absent but live id present rescans and fails", source: nvmeSource, lun: "0", files: sizeOnlyFileMap, live: uuid.MustParse(otherID), wantErr: true, wantRescan: true},
+		{name: "missing size attribute fails without rescanning", source: nvmeSource, lun: "0", wantErr: true, wantRescan: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func(orig func(string, uint32) (uuid.UUID, error)) { getLiveNVMeID = orig }(getLiveNVMeID)
+			getLiveNVMeID = func(string, uint32) (uuid.UUID, error) { return tc.live, tc.liveErr }
+
+			io := azureutils.NewFakeIOHandlerWithOptions(azureutils.FakeIOHandlerOptions{Files: tc.files})
+			err := verifyNVMeNamespaceIdentity(tc.source, tc.lun, io)
+
+			if (err != nil) != tc.wantErr {
+				t.Errorf("verifyNVMeNamespaceIdentity - wantErr = %v but observed error = %v", tc.wantErr, err)
+			}
+			if gotWrites := io.Writes(); tc.wantRescan {
+				require.Len(t, gotWrites, 1, "expected single write for a single rescan")
+				assert.Equal(t, azureutils.FakeWrite{
+					Path: rescanPath,
+					Data: "1",
+					Perm: 0200,
+				}, gotWrites[0])
+			} else {
+				assert.Len(t, gotWrites, 0, "expected zero writes")
 			}
 		})
 	}
